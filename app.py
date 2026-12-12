@@ -10,10 +10,14 @@ Lalu buka di browser Windows:  http://localhost:7860
 Hentikan dengan Ctrl+C di terminal.
 
 Opsi:  --port 7860   --host 127.0.0.1
+       --conf 0.60  --margin 0.15  --ood 80   (ambang peringatan)
 """
 import os
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+# Harus di-set SEBELUM import tensorflow (sama seperti tlmvit_fast.py).
+# oneDNN pada TF 2.22/Windows membuat konvolusi VGG19 ~1000x lebih lambat.
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 import argparse
 import json
@@ -59,6 +63,27 @@ TRANSFORMER_MLP = [128, 64]
 CLASSIFIER_MLP = [1024, 512]
 
 MODE_LABEL = {"baseline": "VGG19 saja (baseline)", "tlmvit": "VGG19 + ViT (TLMViT)"}
+
+# Ambang peringatan keyakinan rendah. Ini heuristik pada softmax, bukan
+# deteksi out-of-distribution yang sebenarnya: citra non-daun masih bisa
+# memperoleh probabilitas tinggi. Peringatan hanya membantu pengguna waspada.
+CONF_MIN = 0.60      # probabilitas kelas teratas minimum
+MARGIN_MIN = 0.15    # selisih probabilitas top-1 dan top-2 minimum
+WARNING_TEXT = (
+    "Keyakinan model rendah. Gambar mungkin bukan daun tanaman atau tidak "
+    "termasuk dalam 15 kelas PlantVillage. Hasil di bawah hanyalah perkiraan "
+    "terbaik dan sebaiknya tidak dipakai sebagai diagnosis."
+)
+
+# Detektor out-of-distribution: jarak Mahalanobis fitur VGG19 (512-d) terhadap
+# sebaran citra latih. Statistik dibuat oleh buat_ood_stats.py.
+OOD_STATS_PATH = "ood_stats.npz"
+OOD_MIN_DIST = 80.0   # validasi: maks 222,7 (1/2064); uji: maks 57,8; non-daun: >= 238
+OOD_WARNING = (
+    "Gambar tampaknya bukan daun tanaman atau berada di luar 15 kelas "
+    "PlantVillage (skor OOD {dist:.1f}, ambang {ambang:g}). Hasil prediksi di "
+    "bawah tidak dapat dipercaya."
+)
 
 
 class ClassTokenAndPosition(layers.Layer):
@@ -125,10 +150,12 @@ def build_head(mode):
 HEADS = {}
 BASE = None
 LOCK = threading.Lock()
+OOD_MEAN = None
+OOD_INV = None
 
 
 def load_models():
-    global BASE
+    global BASE, OOD_MEAN, OOD_INV
     for mode in ["baseline", "tlmvit"]:
         wpath = os.path.join(f"hasil_fast_{mode}", "best.weights.h5")
         if not os.path.exists(wpath):
@@ -144,6 +171,13 @@ def load_models():
     BASE = VGG19(include_top=False, weights="imagenet", input_shape=IMG_SIZE + (3,))
     BASE.trainable = False
     print("[ok] VGG19 dimuat")
+    if os.path.exists(OOD_STATS_PATH):
+        stats = np.load(OOD_STATS_PATH)
+        OOD_MEAN, OOD_INV = stats["mean"], stats["inv_cov"]
+        print(f"[ok] Detektor OOD dimuat (ambang jarak {OOD_MIN_DIST:g})")
+    else:
+        print(f"[!] {OOD_STATS_PATH} tidak ada, peringatan OOD nonaktif "
+              "(jalankan buat_ood_stats.py)")
 
 
 def predict_bytes(data, modes, topk):
@@ -152,14 +186,36 @@ def predict_bytes(data, modes, topk):
     x = preprocess_input(img)[None, ...]
     with LOCK:
         feats = BASE(x, training=False).numpy().astype(np.float16)
+        ood_dist = None
+        if OOD_MEAN is not None:
+            gap = feats.astype(np.float32).mean(axis=(1, 2))[0]
+            diff = gap - OOD_MEAN
+            ood_dist = float(np.sqrt(diff @ OOD_INV @ diff))
         out = []
         for mode in modes:
             probs = HEADS[mode](feats, training=False).numpy()[0]
-            order = np.argsort(probs)[::-1][:topk]
+            order = np.argsort(probs)[::-1]
+            top1 = float(probs[order[0]])
+            top2 = float(probs[order[1]]) if NUM_CLASSES > 1 else 0.0
+            margin = top1 - top2
+            soft_low = top1 < CONF_MIN or margin < MARGIN_MIN
+            ood = ood_dist is not None and ood_dist > OOD_MIN_DIST
+            warning = None
+            if ood:
+                warning = OOD_WARNING.format(dist=ood_dist, ambang=OOD_MIN_DIST)
+            elif soft_low:
+                warning = WARNING_TEXT
             out.append({
                 "model": mode,
                 "label": MODE_LABEL[mode],
-                "top": [{"class": CLASS_NAMES[i], "prob": float(probs[i])} for i in order],
+                "confidence": top1,
+                "margin": margin,
+                "low_confidence": bool(soft_low or ood),
+                "ood_distance": None if ood_dist is None else round(ood_dist, 2),
+                "ood_flagged": bool(ood),
+                "warning": warning,
+                "top": [{"class": CLASS_NAMES[i], "prob": float(probs[i])}
+                        for i in order[:topk]],
             })
     return out
 
@@ -214,6 +270,13 @@ PAGE = r"""<!doctype html>
   .row span { position: relative; display: flex; justify-content: space-between;
               gap: 10px; padding: 8px 10px; font-size: .92rem; }
   .row.top span { color: #fff; font-weight: 600; }
+  .res.low .row.top .bar { background: #d99a2b; }
+  .warn { background: #fff4e0; border: 1px solid #e8b64c; color: #7a4a00;
+          border-radius: 8px; padding: 10px 12px; font-size: .86rem;
+          line-height: 1.45; margin: 0 0 12px; }
+  @media (prefers-color-scheme: dark) {
+    .warn { background: #3a2e14; border-color: #8a6a1f; color: #f0d18a; }
+  }
   .empty, .err { color: var(--muted); }
   .err { color: #c0392b; }
   .note { font-size: .8rem; color: var(--muted); margin-top: 16px; }
@@ -237,7 +300,7 @@ PAGE = r"""<!doctype html>
       <p class="empty">Hasil prediksi akan tampil di sini.</p>
     </section>
   </div>
-  <p class="note">Model hanya mengenal 15 kelas. Gambar di luar kelas tersebut tetap akan ditebak sebagai salah satunya.</p>
+  <p class="note">Model hanya mengenal 15 kelas. Aplikasi menandai gambar yang keyakinannya rendah atau yang tidak cocok dengan sebaran citra daun PlantVillage, lalu menampilkan peringatan bahwa gambar mungkin bukan daun tanaman.</p>
 </main>
 <script>
 const drop = document.getElementById('drop');
@@ -297,6 +360,13 @@ function render(results) {
     const h = document.createElement('h2');
     h.textContent = res.label;
     box.appendChild(h);
+    if (res.low_confidence) {
+      box.classList.add('low');
+      const w = document.createElement('p');
+      w.className = 'warn';
+      w.textContent = res.warning;
+      box.appendChild(w);
+    }
     res.top.forEach((t, i) => {
       const row = document.createElement('div');
       row.className = 'row' + (i === 0 ? ' top' : '');
@@ -379,10 +449,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global CONF_MIN, MARGIN_MIN, OOD_MIN_DIST
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--conf", type=float, default=CONF_MIN,
+                        help="ambang probabilitas top-1 untuk peringatan")
+    parser.add_argument("--margin", type=float, default=MARGIN_MIN,
+                        help="ambang selisih top-1 dan top-2 untuk peringatan")
+    parser.add_argument("--ood", type=float, default=OOD_MIN_DIST,
+                        help="ambang jarak Mahalanobis untuk peringatan non-daun")
     args = parser.parse_args()
+    CONF_MIN, MARGIN_MIN, OOD_MIN_DIST = args.conf, args.margin, args.ood
 
     print("Memuat model, mohon tunggu...")
     load_models()

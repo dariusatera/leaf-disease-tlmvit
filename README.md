@@ -131,6 +131,38 @@ http://localhost:7860
 - Drag and drop foto daun yang ingin dianalisis.
 - Pilihan mode prediksi: **Baseline**, **TLMViT**, atau **Bandingkan kedua model** secara berdampingan.
 - Visualisasi persentase probabilitas Top-5 kelas tertinggi.
+- **Peringatan keyakinan rendah** bila probabilitas top-1 < 0,60 atau selisih top-1/top-2 < 0,15.
+- **Peringatan non-daun (OOD)** bila jarak Mahalanobis fitur VGG19 > 80, sehingga gambar yang tidak cocok dengan sebaran citra daun PlantVillage tidak langsung dipercaya.
+
+---
+
+### 4. Peringatan Gambar Non-Daun (OOD)
+
+Model hanya dilatih pada 15 kelas PlantVillage, sehingga softmax selalu memaksakan
+satu kelas bahkan untuk foto non-daun. Karena itu aplikasi memakai dua lapis pemeriksaan:
+
+1. **Ambang keyakinan** pada softmax: `--conf 0.60` dan `--margin 0.15`.
+2. **Detektor out-of-distribution**: jarak Mahalanobis fitur *global average pooling*
+   VGG19 (512-d) terhadap sebaran fitur latih, dengan ambang `--ood 80`.
+
+Statistik OOD disimpan di `ood_stats.npz` dan dibuat sekali dengan:
+
+```bash
+python buat_ood_stats.py
+```
+
+Kalibrasi pada data yang tersedia (fitur cache):
+
+| Data | Jarak Mahalanobis |
+|---|---|
+| Latih (acuan statistik) | 16.510 citra |
+| Validasi | median 21,2; p99 43,7; 1 dari 2.064 citra > 80 |
+| Uji | median 21,1; maks 57,8; 0 dari 2.064 citra > 80 |
+| Non-daun (6 contoh: screenshot, dokumen, foto) | 199,7 - 1.194,8; semua ter-flag |
+
+Ambang ini adalah heuristik, bukan classifier penolakan yang sempurna. Foto non-daun
+yang secara visual mirip daun (misalnya permukaan hijau bertekstur) masih berpeluang
+lolos, dan satu citra validasi yang tidak lazim ikut ter-flag.
 
 ---
 
@@ -149,6 +181,8 @@ leaf-disease-tlmvit/
 │   ├── kurva_training.png         # Kurva akurasi & loss TLMViT
 │   └── laporan_klasifikasi.txt    # Precision, recall, f1-score TLMViT
 ├── app.py                         # Aplikasi web inferensi lokal
+├── buat_ood_stats.py              # Pembuat statistik detektor OOD (Mahalanobis)
+├── ood_stats.npz                  # mean + inverse covariance fitur VGG19
 ├── tlmvit_fast.py                 # Script ekstraksi fitur, training & evaluasi
 ├── perbandingan_akhir.txt         # Ringkasan metrik akhir kedua model
 ├── requirements.txt               # Daftar dependensi Python
